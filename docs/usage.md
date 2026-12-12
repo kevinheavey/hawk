@@ -32,6 +32,9 @@ with `--fix`.
   unit struct `Value` does not exercise its derived `Default` implementation.
   Calling `Value::default()`, writing `let _: Value = Default::default();`,
   or passing `Value` to a function that requires `T: Default` uses the impl.
+  Hawk follows direct element bounds on array and tuple implementations.
+  For example, defaulting `[Value; 2]` requires `Value: Default`, while
+  defaulting `[Value; 0]` leaves that implementation unused.
   For derives, the diagnostic points at the derive invocation.
 
 Hawk checks declarations compiled for the selected production libraries

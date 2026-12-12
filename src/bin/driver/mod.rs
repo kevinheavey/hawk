@@ -1638,7 +1638,7 @@ fn workspace_root() -> &'static Path {
 }
 
 struct ReferenceVisitor<'tcx, 'uses> {
-    trait_uses: Option<&'uses mut traits::Uses>,
+    trait_uses: Option<&'uses mut traits::Uses<'tcx>>,
     tcx: TyCtxt<'tcx>,
     source: DefId,
     edge_kind: EdgeKind,

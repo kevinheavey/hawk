@@ -52,13 +52,40 @@ pub(super) fn classify(tcx: TyCtxt<'_>, local: LocalDefId, definition: &mut Defi
     }
 }
 
+// Match an impl's type parameter to a direct component of the observed
+// self type. Recursion on these components strictly decreases the type size.
+fn direct_argument<'tcx>(
+    pattern: ty::Ty<'tcx>,
+    concrete: ty::Ty<'tcx>,
+    parameter: ty::Ty<'tcx>,
+) -> Option<ty::Ty<'tcx>> {
+    if !matches!(parameter.kind(), ty::Param(_)) {
+        return None;
+    }
+    match (*pattern.kind(), *concrete.kind()) {
+        (ty::Adt(_, params), ty::Adt(_, args)) => params
+            .iter()
+            .position(|arg| arg.as_type() == Some(parameter))
+            .map(|index| args.type_at(index)),
+        (ty::Array(param, _), ty::Array(element, _)) => (param == parameter).then_some(element),
+        (ty::Tuple(params), ty::Tuple(elements)) => params
+            .iter()
+            .position(|param| param == parameter)
+            .map(|index| elements[index]),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Uses {
+pub(super) struct Uses<'tcx> {
+    // Repeated components of nested tuples can otherwise multiply the
+    // work at every level. These recursive queries have no trait arguments.
+    followed_bounds: HashSet<(DefId, ty::Ty<'tcx>)>,
     pub(super) targets: HashSet<DefId>,
 }
 
-impl Uses {
-    pub(super) fn observe_declaration(&mut self, tcx: TyCtxt<'_>, local: LocalDefId) {
+impl<'tcx> Uses<'tcx> {
+    pub(super) fn observe_declaration(&mut self, tcx: TyCtxt<'tcx>, local: LocalDefId) {
         let did = local.to_def_id();
         match tcx.def_kind(did) {
             DefKind::Impl { of_trait: true } => {
@@ -112,7 +139,7 @@ impl Uses {
         }
     }
 
-    fn observe_bounds<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item: DefId, concrete: ty::Ty<'tcx>) {
+    fn observe_bounds(&mut self, tcx: TyCtxt<'tcx>, item: DefId, concrete: ty::Ty<'tcx>) {
         for &(clause, _) in tcx.explicit_item_bounds(item).skip_binder() {
             if let Some(bound) = clause.as_trait_clause() {
                 self.observe_impl(tcx, bound.skip_binder().trait_ref.def_id, concrete, None);
@@ -120,22 +147,31 @@ impl Uses {
         }
     }
 
-    fn observe_impl<'tcx>(
+    fn observe_impl(
         &mut self,
         tcx: TyCtxt<'tcx>,
         trait_id: DefId,
         ty: ty::Ty<'tcx>,
         trait_args: Option<ty::GenericArgsRef<'tcx>>,
     ) {
-        let ty::Adt(_, args) = *ty.kind() else { return };
-        if !supported_trait(tcx, trait_id) {
+        if !matches!(ty.kind(), ty::Adt(..) | ty::Array(..) | ty::Tuple(..))
+            || !supported_trait(tcx, trait_id)
+        {
             return;
         }
         for candidate in tcx.non_blanket_impls_for_ty(trait_id, ty) {
-            let implementation = tcx
-                .impl_trait_ref(candidate)
-                .instantiate_identity()
-                .skip_norm_wip();
+            let raw = tcx.impl_trait_ref(candidate).instantiate_identity();
+            // Array lengths in impl headers can be unevaluated constants.
+            // Compare their values before considering the impl's bounds.
+            let implementation = if matches!(ty.kind(), ty::Array(..)) {
+                tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::non_body_analysis(tcx, candidate),
+                    raw,
+                )
+                .unwrap_or_else(|_| raw.skip_norm_wip())
+            } else {
+                raw.skip_norm_wip()
+            };
             let pattern = implementation.self_ty();
             let overlap = ty::DeepRejectCtxt::relate_infer_infer(tcx);
             if !trait_args.map_or_else(
@@ -145,34 +181,26 @@ impl Uses {
                 continue;
             }
             self.targets.insert(candidate);
-            // Follow bounds on direct type parameters, e.g. a derived
-            // Wrapper<T>: Default can require T: Default. Recurse only on
-            // strict subterms of the original type, never arbitrary predicates.
-            if !args.is_empty()
-                && let ty::Adt(_, params) = *pattern.kind()
-            {
-                for &(clause, _) in tcx.clauses_of(candidate).clauses {
-                    if let Some(bound) = clause.as_trait_clause() {
-                        let reference = bound.skip_binder().trait_ref;
-                        if let ty::Param(_) = reference.self_ty().kind()
-                            && let Some(index) = params
-                                .iter()
-                                .position(|arg| arg.as_type() == Some(reference.self_ty()))
-                        {
-                            self.observe_impl(tcx, reference.def_id, args.type_at(index), None);
-                        }
-                    }
+            if matches!(ty.kind(), ty::Adt(_, args) if args.is_empty()) {
+                continue;
+            }
+            // Follow only bounds that the matching impl actually requires.
+            // For example, [T; 0]: Default has no T: Default requirement.
+            for &(clause, _) in tcx.clauses_of(candidate).clauses {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                let reference = bound.skip_binder().trait_ref;
+                if let Some(argument) = direct_argument(pattern, ty, reference.self_ty())
+                    && self.followed_bounds.insert((reference.def_id, argument))
+                {
+                    self.observe_impl(tcx, reference.def_id, argument, None);
                 }
             }
         }
     }
 
-    fn observe_item<'tcx>(
-        &mut self,
-        tcx: TyCtxt<'tcx>,
-        item: DefId,
-        args: ty::GenericArgsRef<'tcx>,
-    ) {
+    fn observe_item(&mut self, tcx: TyCtxt<'tcx>, item: DefId, args: ty::GenericArgsRef<'tcx>) {
         if let Some(trait_id) = tcx.trait_of_assoc(item) {
             self.targets.insert(item);
             let reference = ty::TraitRef::from_assoc(tcx, trait_id, args);
@@ -198,7 +226,7 @@ impl Uses {
         }
     }
 
-    pub(super) fn observe_expr<'tcx>(
+    pub(super) fn observe_expr(
         &mut self,
         tcx: TyCtxt<'tcx>,
         results: &'tcx ty::TypeckResults<'tcx>,

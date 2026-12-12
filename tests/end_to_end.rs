@@ -4150,3 +4150,59 @@ fn main() { Value.used(); }
     assert!(stdout.contains("warning[hawk::unused_trait_impl]"));
     assert!(!stdout.contains("hawk::unused_trait_method"));
 }
+
+#[test]
+fn trait_usage_follows_array_and_tuple_impl_bounds() {
+    let context = HawkTestContext::new("unused_traits");
+    fs::write(
+        context.workspace().join("library/src/lib.rs"),
+        r"
+#[derive(Default)]
+pub struct Group<'a>(pub Vec<&'a [u8]>);
+#[derive(Default)]
+pub struct Nested;
+#[derive(Default)]
+pub struct Empty;
+#[derive(Default)]
+pub struct Unrelated;
+pub trait ArrayMarker {
+    fn mark(&self) {}
+}
+impl<T: Default> ArrayMarker for [T; 1] {}
+impl<T> ArrayMarker for [T; 2] {}
+",
+    )
+    .unwrap();
+    fs::write(
+        context.workspace().join("app/src/main.rs"),
+        r"
+use library::{ArrayMarker, Empty, Group, Nested, Unrelated};
+
+fn requires_default<T: Default>() {}
+
+fn main() {
+    let _: [Group<'_>; 2] = Default::default();
+    requires_default::<[(u8, [Nested; 3]); 1]>();
+    let _: [Empty; 0] = Default::default();
+    [Unrelated, Unrelated].mark();
+}
+",
+    )
+    .unwrap();
+    let output = context.run(&["--only", "unused-traits", "--output-format=json"]);
+    context.assert_success(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["identity"]["item"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        items,
+        [
+            "impl std::default::Default for Empty",
+            "impl std::default::Default for Unrelated"
+        ]
+    );
+}
