@@ -1761,6 +1761,18 @@ impl<'tcx> Visitor<'tcx> for ReferenceVisitor<'tcx, '_> {
         let _ = hir_id;
     }
 
+    fn visit_ty(&mut self, node: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
+        // Derives such as Eq check field bounds in local type annotations.
+        if let Some(uses) = &mut self.trait_uses
+            && let Some(results) = self.typeck_results
+            && let Some(t) = results.node_type_opt(node.hir_id)
+            && let ty::Adt(def, args) = *t.kind()
+        {
+            uses.observe_predicates(self.tcx, def.did(), args);
+        }
+        intravisit::walk_ty(self, node);
+    }
+
     fn visit_expr(&mut self, expression: &'tcx hir::Expr<'tcx>) {
         if let Some(typeck_results) = self.typeck_results {
             if let Some(uses) = &mut self.trait_uses {

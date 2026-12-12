@@ -2,6 +2,8 @@
 //! visibility edges: an impl body is a conservative root, not a call to itself.
 
 use super::{DefId, DefKind, Definition, DefinitionKind, LocalDefId, TyCtxt, hir, source_span, ty};
+use rustc_middle::traits::ImplSource;
+use rustc_middle::ty::TypeVisitableExt;
 use rustc_middle::ty::print::PrintTraitRefExt;
 use std::collections::HashSet;
 
@@ -67,7 +69,9 @@ fn direct_argument<'tcx>(
             .iter()
             .position(|arg| arg.as_type() == Some(parameter))
             .map(|index| args.type_at(index)),
-        (ty::Array(param, _), ty::Array(element, _)) => (param == parameter).then_some(element),
+        (ty::Ref(_, param, _), ty::Ref(_, element, _))
+        | (ty::Slice(param), ty::Slice(element))
+        | (ty::Array(param, _), ty::Array(element, _)) => (param == parameter).then_some(element),
         (ty::Tuple(params), ty::Tuple(elements)) => params
             .iter()
             .position(|param| param == parameter)
@@ -78,6 +82,8 @@ fn direct_argument<'tcx>(
 
 #[derive(Default)]
 pub(super) struct Uses<'tcx> {
+    // Include trait arguments: e.g. From<A> and From<B> have different obligations.
+    resolved: HashSet<ty::TraitRef<'tcx>>,
     // Repeated components of nested tuples can otherwise multiply the
     // work at every level. These recursive queries have no trait arguments.
     followed_bounds: HashSet<(DefId, ty::Ty<'tcx>)>,
@@ -97,6 +103,15 @@ impl<'tcx> Uses<'tcx> {
                     if parent != reference.def_id {
                         self.observe_impl(tcx, parent, reference.self_ty(), None);
                     }
+                }
+            }
+            DefKind::AssocTy => {
+                if let Some(item) = tcx.trait_item_of(did) {
+                    self.observe_bounds(
+                        tcx,
+                        item,
+                        tcx.type_of(did).instantiate_identity().skip_norm_wip(),
+                    );
                 }
             }
             DefKind::AssocFn => {
@@ -154,9 +169,61 @@ impl<'tcx> Uses<'tcx> {
         ty: ty::Ty<'tcx>,
         trait_args: Option<ty::GenericArgsRef<'tcx>>,
     ) {
-        if !matches!(ty.kind(), ty::Adt(..) | ty::Array(..) | ty::Tuple(..))
-            || !supported_trait(tcx, trait_id)
+        // From itself is a language item, but its selected impl can require
+        // another trait, including through Into and the desugaring of `?`.
+        if !supported_trait(tcx, trait_id) && tcx.lang_items().from_trait() != Some(trait_id) {
+            return;
+        }
+        // Tuple and closure Clone implementations are built into rustc.
+        // There is no impl item whose predicates we could instantiate.
+        if tcx.lang_items().clone_trait() == Some(trait_id) {
+            match *ty.kind() {
+                ty::Tuple(elements) => {
+                    for element in elements {
+                        self.follow_bound(tcx, trait_id, element);
+                    }
+                    return;
+                }
+                ty::Closure(_, args) => {
+                    self.follow_bound(tcx, trait_id, args.as_closure().tupled_upvars_ty());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let reference = trait_args
+            .map(|args| ty::TraitRef::new_from_args(tcx, trait_id, args))
+            .or_else(|| {
+                (tcx.generics_of(trait_id).count() == 1)
+                    .then(|| ty::TraitRef::new(tcx, trait_id, [ty]))
+            });
+        if let Some(reference) = reference
+            && !reference.has_non_region_param()
+            && !reference.has_escaping_bound_vars()
+            && !reference.has_infer()
+            && !reference.has_placeholders()
         {
+            let env = ty::TypingEnv::fully_monomorphized();
+            if let Ok(reference) =
+                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(reference))
+            {
+                if !self.resolved.insert(reference) {
+                    return;
+                }
+                if let Ok(ImplSource::UserDefined(selected)) =
+                    tcx.codegen_select_candidate(env.as_query_input(reference))
+                {
+                    self.targets.insert(selected.impl_def_id);
+                    self.observe_predicates(tcx, selected.impl_def_id, selected.args);
+                    return;
+                }
+            }
+        }
+        // For generic or ambiguous calls, keep the conservative structural match.
+        if !matches!(
+            ty.kind(),
+            ty::Adt(..) | ty::Array(..) | ty::Tuple(..) | ty::Ref(..) | ty::Slice(..)
+        ) {
             return;
         }
         for candidate in tcx.non_blanket_impls_for_ty(trait_id, ty) {
@@ -191,12 +258,16 @@ impl<'tcx> Uses<'tcx> {
                     continue;
                 };
                 let reference = bound.skip_binder().trait_ref;
-                if let Some(argument) = direct_argument(pattern, ty, reference.self_ty())
-                    && self.followed_bounds.insert((reference.def_id, argument))
-                {
-                    self.observe_impl(tcx, reference.def_id, argument, None);
+                if let Some(argument) = direct_argument(pattern, ty, reference.self_ty()) {
+                    self.follow_bound(tcx, reference.def_id, argument);
                 }
             }
+        }
+    }
+
+    fn follow_bound(&mut self, tcx: TyCtxt<'tcx>, trait_id: DefId, argument: ty::Ty<'tcx>) {
+        if self.followed_bounds.insert((trait_id, argument)) {
+            self.observe_impl(tcx, trait_id, argument, None);
         }
     }
 
@@ -209,6 +280,15 @@ impl<'tcx> Uses<'tcx> {
             self.targets.insert(method);
             self.targets.insert(tcx.parent(item));
         }
+        self.observe_predicates(tcx, item, args);
+    }
+
+    pub(super) fn observe_predicates(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        item: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) {
         // A bound alone needs the impl, even if the generic body never calls
         // a method. Instantiate at the use site, including external functions.
         if !args.is_empty() {
@@ -244,17 +324,30 @@ impl<'tcx> Uses<'tcx> {
         let mut source = results.expr_ty(expr);
         for adjustment in results.expr_adjustments(expr) {
             let target = adjustment.target;
-            if let ty::Dynamic(predicates, _) = *target.builtin_deref(true).unwrap_or(target).kind()
-                && let Some(principal) = predicates.principal()
-            {
-                self.observe_impl(
-                    tcx,
-                    principal.skip_binder().def_id,
-                    source.builtin_deref(true).unwrap_or(source),
-                    None,
-                );
-            }
+            self.observe_coercion(tcx, source, target);
             source = target;
+        }
+    }
+
+    fn observe_coercion(&mut self, tcx: TyCtxt<'tcx>, source: ty::Ty<'tcx>, target: ty::Ty<'tcx>) {
+        match (*source.kind(), *target.kind()) {
+            (_, ty::Dynamic(predicates, _)) => {
+                if let Some(principal) = predicates.principal() {
+                    let reference = principal.with_self_ty(tcx, source).skip_binder();
+                    self.observe_impl(tcx, reference.def_id, source, Some(reference.args));
+                }
+            }
+            (ty::Ref(_, a, _) | ty::RawPtr(a, _), ty::Ref(_, b, _) | ty::RawPtr(b, _)) => {
+                self.observe_coercion(tcx, a, b);
+            }
+            (ty::Adt(a, from), ty::Adt(b, to)) if a == b => {
+                for (src, dst) in from.types().zip(to.types()) {
+                    if src != dst {
+                        self.observe_coercion(tcx, src, dst);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -792,6 +792,9 @@ pub fn analyze_with_options<'a>(
         .iter()
         .chain(test_fragments)
         .flat_map(|fragment| &fragment.trait_uses)
+        // An integration test can include the exact same source under
+        // another crate and module name. Reuse physical-source equivalence.
+        .flat_map(|id| std::iter::once(id).chain(equivalents.group(*id)))
         .filter_map(|id| definitions.get(id))
         .map(|definition| definition_identity(definition))
         .collect();

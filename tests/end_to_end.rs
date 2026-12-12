@@ -4206,3 +4206,126 @@ fn main() {
         ]
     );
 }
+
+#[test]
+fn trait_usage_follows_selected_impls_and_type_bounds() {
+    let context = HawkTestContext::new("unused_traits");
+    fs::write(
+        context.workspace().join("library/src/lib.rs"),
+        r"
+#[derive(Debug, PartialEq, Eq)]
+pub struct Field;
+#[derive(Debug, PartialEq, Eq)]
+pub struct Outer(pub Vec<Box<Field>>);
+
+pub trait Base { fn base(&self) {} }
+pub trait Indirect { fn via(&self) {} }
+impl<T: Base> Indirect for T {}
+pub struct Shared;
+impl Base for Shared {}
+pub struct Used;
+impl Base for Used {}
+pub struct Spare;
+impl Base for Spare {}
+
+pub trait Lookup { fn lookup(&self) {} }
+pub struct Table;
+impl Lookup for Table {}
+pub trait Backend { type Routes<'a>: Lookup; }
+impl Backend for Used { type Routes<'a> = Table; }
+
+pub struct Source;
+impl std::fmt::Display for Source {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+}
+pub struct Destination;
+impl<T: std::fmt::Display> From<T> for Destination {
+    fn from(_: T) -> Self { Destination }
+}
+#[derive(Clone)]
+pub struct Element;
+#[derive(Clone)]
+pub struct TupleMember;
+#[derive(Clone)]
+pub struct Captured;
+",
+    )
+    .unwrap();
+    fs::write(
+        context.workspace().join("app/src/main.rs"),
+        r"
+use library::*;
+use std::sync::Arc;
+fn convert(src: Result<(), Source>) -> Result<(), Destination> {
+    src?;
+    Ok(())
+}
+fn main() {
+    let _ = Outer(vec![]);
+    let _: &dyn Indirect = &Used;
+    let _shared: Arc<dyn Indirect> = Arc::new(Shared);
+    let _ = Box::new((0, TupleMember)).clone();
+    let captured = Captured;
+    let _ = (move || captured).clone();
+    let _ = Arc::make_mut(&mut Arc::new(Element));
+    let _ = convert(Err(Source));
+}
+",
+    )
+    .unwrap();
+    let output = context.run(&["--only", "unused-traits", "--output-format=json"]);
+    context.assert_success(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "hawk::unused_trait_impl")
+        .map(|d| d["identity"]["item"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        items,
+        [
+            "impl std::fmt::Debug for Outer",
+            "impl std::cmp::Eq for Outer",
+            "impl Base for Spare",
+        ]
+    );
+}
+
+#[test]
+fn trait_usage_matches_source_included_by_an_integration_test() {
+    let context = HawkTestContext::new("unused_traits");
+    let library = context.workspace().join("library");
+    fs::write(
+        library.join("src/lib.rs"),
+        "#[derive(Debug, Default)] pub struct Value;",
+    )
+    .unwrap();
+    fs::create_dir_all(library.join("tests")).unwrap();
+    fs::write(
+        library.join("tests/included.rs"),
+        r#"
+mod nested {
+    include!("../src/lib.rs");
+    #[test]
+    fn show() { println!("{:?}", Value); }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        context.workspace().join("app/src/main.rs"),
+        "fn main() { let _ = library::Value; }",
+    )
+    .unwrap();
+    let output = context.run(&["--only", "unused-traits", "--output-format=json"]);
+    context.assert_success(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = report["diagnostics"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(
+        findings[0]["identity"]["item"],
+        "impl std::default::Default for Value"
+    );
+}

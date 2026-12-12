@@ -32,9 +32,11 @@ with `--fix`.
   unit struct `Value` does not exercise its derived `Default` implementation.
   Calling `Value::default()`, writing `let _: Value = Default::default();`,
   or passing `Value` to a function that requires `T: Default` uses the impl.
-  Hawk follows direct element bounds on array and tuple implementations.
-  For example, defaulting `[Value; 2]` requires `Value: Default`, while
-  defaulting `[Value; 0]` leaves that implementation unused.
+  For concrete types Hawk asks rustc which implementation applies and
+  follows its bounds. For example, `value.to_string()` can require
+  `Display` through a blanket impl, and `?` can require `Error` through
+  an error conversion. Defaulting `[Value; 2]` requires `Value: Default`,
+  while defaulting `[Value; 0]` leaves that implementation unused.
   For derives, the diagnostic points at the derive invocation.
 
 Hawk checks declarations compiled for the selected production libraries
@@ -44,7 +46,13 @@ from a production entry point. This keeps the audit independent of the
 visibility analysis, which treats trait bodies as reachable. An unused
 method and an unused implementation can produce separate findings.
 
-These are candidates for review. Hawk skips blanket impls, traits without
+A derive can keep another implementation in use. For example, if
+`Outer(Vec<Inner>)` and `Inner` both derive `Debug`, the generated formatter
+for `Outer` needs `Inner: Debug`. If you remove the outer derive, rerun
+Hawk to check the inner one. Removing a derive can also leave helper
+attributes, imports or fields unused.
+
+These are candidates for review. Hawk omits findings for blanket impls, traits without
 methods, most compiler language items (including `Drop` and operators), and
 macro-generated declarations other than automatically derived impls.
 It can miss uses through complex blanket impls, associated types, indirect
