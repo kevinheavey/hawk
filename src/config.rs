@@ -1023,6 +1023,7 @@ mod tests {
             }],
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         }

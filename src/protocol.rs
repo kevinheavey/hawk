@@ -10,7 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// required environment value; sources outside the workspace stay absolute.
 /// Uniform field group completeness became explicit in 10.
 /// Version 11 adds replayable fragment references to instrumented Cargo checks.
-pub const VERSION: u32 = 11;
+/// Version 12 adds optional trait usage collection.
+pub const VERSION: u32 = 12;
 
 pub const VERSION_ARGUMENT: &str = "--hawk-protocol-version";
 
@@ -135,7 +136,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "unsupported Hawk protocol version 1; expected 11"
+            "unsupported Hawk protocol version 1; expected 12"
         );
     }
 }

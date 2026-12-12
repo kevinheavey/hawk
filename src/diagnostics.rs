@@ -176,6 +176,22 @@ fn write_diagnostic(
         production_description
     };
     let (message, help, marker) = match (finding.kind, finding.definition.kind, finding.test_only) {
+        (FindingKind::UnusedTraitMethod, _, _) => (
+            format!(
+                "trait method `{}` has no observed workspace uses",
+                finding.definition.name
+            ),
+            "check indirect callers before removing the method from the trait and its implementations",
+            "trait method",
+        ),
+        (FindingKind::UnusedTraitImpl, _, _) => (
+            format!(
+                "`{}` has no observed workspace uses",
+                finding.definition.name
+            ),
+            "check implicit trait requirements before removing this implementation or derive",
+            "trait implementation",
+        ),
         (FindingKind::DeadPublic, DefinitionKind::EnumVariant, _) => (
             format!(
                 "`{}` is a public enum variant but is not reachable from {dead_reachability_source}",

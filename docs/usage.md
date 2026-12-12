@@ -6,6 +6,49 @@ covers invoking the tool; see [Configuration](configuration.md) for the
 `hawk.toml` reference and [Architecture](architecture.md) for the analysis
 model.
 
+## Unused trait checks
+
+Use a [source build of this fork](../README.md#unused-trait-checks-in-this-fork).
+To run just these two checks or add either to the usual visibility checks, run
+one of the following commands in the workspace being analyzed.
+
+```sh
+cargo hawk check --only unused-traits
+cargo hawk check -W hawk::unused_trait_method
+cargo hawk check -W hawk::unused_trait_impl
+```
+
+Both checks are off by default. With `--only unused-traits`, both start at
+warning level. You can still use `-A` or `-D` to change their severity and
+`--output-format=json` to inspect the results. Neither check applies edits
+with `--fix`.
+
+- `hawk::unused_trait_method` reports required and provided trait functions
+  with no observed reference. Implementing a method does not count as
+  calling it. A generic call, a call on a trait object, or taking the method
+  as a function pointer can count as a reference.
+- `hawk::unused_trait_impl` reports positive implementations of traits with
+  methods on named structs, enums and unions. For example, constructing a
+  unit struct `Value` does not exercise its derived `Default` implementation.
+  Calling `Value::default()`, writing `let _: Value = Default::default();`,
+  or passing `Value` to a function that requires `T: Default` uses the impl.
+  For derives, the diagnostic points at the derive invocation.
+
+Hawk checks declarations compiled for the selected production libraries
+and binaries, including private declarations. It counts references in all
+checked code, including tests, generated bodies, and functions unreachable
+from a production entry point. This keeps the audit independent of the
+visibility analysis, which treats trait bodies as reachable. An unused
+method and an unused implementation can produce separate findings.
+
+These are candidates for review. Hawk skips blanket impls, traits without
+methods, most compiler language items (including `Drop` and operators), and
+macro-generated declarations other than automatically derived impls.
+It can miss uses through complex blanket impls, associated types, indirect
+bounds, or code outside the checked targets. Ambiguous generic calls can
+keep several implementations live. Verify removals by rebuilding and testing
+the affected targets and feature combinations.
+
 ## Install a prebuilt release
 
 Hawk is pinned to Rust 1.100.0 and uses `rustc_private`. A prebuilt release

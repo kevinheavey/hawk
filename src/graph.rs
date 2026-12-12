@@ -10,6 +10,7 @@ use crate::protocol::{ProductionTargetKind, ProtocolVersion};
 pub struct CollectionOptions {
     preserve_uniform_field_visibility: bool,
     collect_declaration_spans: bool,
+    pub collect_trait_uses: bool,
 }
 
 impl CollectionOptions {
@@ -23,6 +24,7 @@ impl CollectionOptions {
         Self {
             preserve_uniform_field_visibility,
             collect_declaration_spans: false,
+            collect_trait_uses: false,
         }
     }
 
@@ -40,8 +42,8 @@ impl CollectionOptions {
         self.collect_declaration_spans
     }
 
-    pub const fn as_env_value(self) -> &'static str {
-        match (
+    pub fn as_env_value(self) -> String {
+        let options = match (
             self.preserve_uniform_field_visibility,
             self.collect_declaration_spans,
         ) {
@@ -49,17 +51,25 @@ impl CollectionOptions {
             (true, false) => Self::PRESERVE_UNIFORM_FIELD_VISIBILITY,
             (false, true) => Self::COLLECT_DECLARATION_SPANS,
             (true, true) => Self::PRESERVE_AND_COLLECT,
+        };
+        if self.collect_trait_uses {
+            format!("traits,{options}")
+        } else {
+            options.to_owned()
         }
     }
 
     pub fn from_env_value(value: Option<&str>) -> Option<Self> {
-        match value {
+        let with_traits = value.and_then(|s| s.strip_prefix("traits,"));
+        let mut options = match with_traits.or(value) {
             None | Some(Self::DEFAULT) => Some(Self::default()),
             Some(Self::PRESERVE_UNIFORM_FIELD_VISIBILITY) => Some(Self::new(true)),
             Some(Self::COLLECT_DECLARATION_SPANS) => Some(Self::default().with_declaration_spans()),
             Some(Self::PRESERVE_AND_COLLECT) => Some(Self::new(true).with_declaration_spans()),
             Some(_) => None,
-        }
+        }?;
+        options.collect_trait_uses = with_traits.is_some();
+        Some(options)
     }
 }
 
@@ -79,6 +89,9 @@ pub struct Fragment {
     pub definitions: Vec<Definition>,
     pub edges: Vec<Edge>,
     pub roots: Vec<DefinitionId>,
+    /// Referenced trait methods and implementations, independent of visibility roots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_uses: Vec<DefinitionId>,
     pub conservative_roots: Vec<DefinitionId>,
     pub required_public_roots: Vec<DefinitionId>,
 }
@@ -171,6 +184,8 @@ pub enum DefinitionKind {
     InherentMethod,
     InherentAssociatedConstant,
     Trait,
+    TraitMethod,
+    TraitImpl,
     Struct,
     Enum,
     Union,
@@ -216,6 +231,8 @@ pub struct ExpansionSpan {
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     DeadPublic,
+    UnusedTraitMethod,
+    UnusedTraitImpl,
     UnnecessaryPublic,
     UnnecessaryRestrictedVisibility,
     UnnecessaryCrateVisibility,
@@ -242,6 +259,8 @@ impl VisibilityReduction {
 impl FindingKind {
     pub fn code(self) -> &'static str {
         match self {
+            Self::UnusedTraitMethod => "hawk::unused_trait_method",
+            Self::UnusedTraitImpl => "hawk::unused_trait_impl",
             Self::DeadPublic => "hawk::dead_public",
             Self::UnnecessaryPublic => "hawk::unnecessary_public",
             Self::UnnecessaryRestrictedVisibility => "hawk::unnecessary_restricted_visibility",
@@ -251,6 +270,8 @@ impl FindingKind {
 
     pub fn from_code(code: &str) -> Option<Self> {
         match code {
+            "hawk::unused_trait_method" => Some(Self::UnusedTraitMethod),
+            "hawk::unused_trait_impl" => Some(Self::UnusedTraitImpl),
             "hawk::dead_public" => Some(Self::DeadPublic),
             "hawk::unnecessary_public" => Some(Self::UnnecessaryPublic),
             "hawk::unnecessary_restricted_visibility" => {
@@ -263,7 +284,7 @@ impl FindingKind {
 
     pub const fn visibility_reduction(self) -> Option<VisibilityReduction> {
         match self {
-            Self::DeadPublic => None,
+            Self::DeadPublic | Self::UnusedTraitMethod | Self::UnusedTraitImpl => None,
             Self::UnnecessaryPublic => Some(VisibilityReduction::Crate),
             Self::UnnecessaryRestrictedVisibility => Some(VisibilityReduction::Private),
             Self::UnnecessaryCrateVisibility => Some(VisibilityReduction::Super),
@@ -763,6 +784,46 @@ pub fn analyze_with_options<'a>(
             &visibility_equivalents,
             &visibility_finding_kinds,
         );
+    }
+
+    // A reference in any checked configuration (even inside an otherwise dead
+    // body) counts. Match by source across distinct test and production crates.
+    let used_traits: FxHashSet<_> = production_fragments
+        .iter()
+        .chain(test_fragments)
+        .flat_map(|fragment| &fragment.trait_uses)
+        .filter_map(|id| definitions.get(id))
+        .map(|definition| definition_identity(definition))
+        .collect();
+    for fragment in production_fragments
+        .iter()
+        .filter(|f| audited_fragments.contains(f))
+    {
+        if (!candidate_crates.contains(&fragment.crate_name)
+            && fragment.product_root_kind != Some(ProductionTargetKind::Binary))
+            || excluded_crates.contains(&fragment.crate_name)
+        {
+            continue;
+        }
+        for definition in &fragment.definitions {
+            let kind = match definition.kind {
+                DefinitionKind::TraitMethod => FindingKind::UnusedTraitMethod,
+                DefinitionKind::TraitImpl => FindingKind::UnusedTraitImpl,
+                _ => continue,
+            };
+            let identity = definition_identity(definition);
+            if !definition.dead_code_allowed
+                && !used_traits.contains(&identity)
+                && reported.insert(identity)
+            {
+                findings.push(Finding {
+                    kind,
+                    definition,
+                    test_only: false,
+                    test_compiled_only: false,
+                });
+            }
+        }
     }
 
     findings.sort_by_key(|finding| {
@@ -1514,6 +1575,7 @@ mod tests {
                 definitions: vec![node("main", "app", false)],
                 edges: vec![],
                 roots: vec![test_id("main")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1531,6 +1593,7 @@ mod tests {
                 definitions,
                 edges,
                 roots: vec![],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1557,6 +1620,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![test_id("test_main")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1574,6 +1638,7 @@ mod tests {
                 definitions,
                 edges,
                 roots: vec![],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1700,6 +1765,7 @@ mod tests {
                 kind: EdgeKind::Body,
             }],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         }];
@@ -1789,6 +1855,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![test_id("consumer_test")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1851,6 +1918,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1875,6 +1943,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![test_id("consumer_test")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -1933,6 +2002,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![test_id("example_main")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             },
@@ -3215,6 +3285,7 @@ mod tests {
             definitions: vec![duplicate],
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         });
@@ -3327,6 +3398,7 @@ mod tests {
             definitions: vec![generated_dead],
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         });
@@ -3373,6 +3445,7 @@ mod tests {
             definitions: vec![generated_dead],
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         });
@@ -3429,6 +3502,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![test_id("binary_main")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             });
@@ -3488,6 +3562,7 @@ mod tests {
                     kind: EdgeKind::Body,
                 }],
                 roots: vec![test_id("test")],
+                trait_uses: vec![],
                 conservative_roots: vec![],
                 required_public_roots: vec![],
             });

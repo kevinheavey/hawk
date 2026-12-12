@@ -1,3 +1,5 @@
+mod traits;
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -210,7 +212,7 @@ impl Callbacks for HawkCallbacks {
             ));
             env_depinfo.insert((
                 Symbol::intern(protocol::COLLECTION_OPTIONS_ENV),
-                Some(Symbol::intern(collection_options)),
+                Some(Symbol::intern(&collection_options)),
             ));
         }));
     }
@@ -698,6 +700,14 @@ fn collect_fragment(
         }
     }
 
+    let mut trait_uses = collection_options
+        .collect_trait_uses
+        .then(traits::Uses::default);
+    if let Some(uses) = &mut trait_uses {
+        for opaque in crate_items.opaques() {
+            uses.observe_declaration(tcx, opaque);
+        }
+    }
     let mut edges = Vec::new();
     for def_id in tcx.hir_body_owners() {
         let body = tcx.hir_body_owned_by(def_id);
@@ -708,10 +718,14 @@ fn collect_fragment(
             Some(tcx.typeck_body(body.id())),
             true,
         );
+        visitor.trait_uses = trait_uses.as_mut();
         visitor.visit_body(body);
         visitor.finish(&mut edges);
     }
     for def_id in declaration_def_ids(tcx) {
+        if let Some(uses) = &mut trait_uses {
+            uses.observe_declaration(tcx, def_id);
+        }
         let edge_start = edges.len();
         let mut visitor = ReferenceVisitor::new(
             tcx,
@@ -968,7 +982,14 @@ fn collect_fragment(
     conservative_roots.sort();
     conservative_roots.dedup();
 
+    let mut trait_uses: Vec<_> = trait_uses
+        .into_iter()
+        .flat_map(|uses| uses.targets)
+        .map(|target| id(tcx, target))
+        .collect();
+    trait_uses.sort_unstable();
     Fragment {
+        trait_uses,
         protocol_version: crate::protocol::ProtocolVersion,
         package_name,
         crate_name,
@@ -1240,7 +1261,7 @@ fn definition(
         .then(|| tcx.local_visibility(def_id));
     let restricted_visible_api =
         matches!(restricted_visibility, Some(ty::Visibility::Restricted(_)));
-    Definition {
+    let mut definition = Definition {
         id: id(tcx, def_id.to_def_id()),
         crate_name: crate_name.into(),
         name: definition_name(tcx, def_id, kind),
@@ -1263,7 +1284,16 @@ fn definition(
             .lint_level_spec_at_node(DEAD_CODE, tcx.local_def_id_to_hir_id(def_id))
             .level()
             == Level::Allow,
+    };
+    if collection_options.collect_trait_uses && kind == DefinitionKind::Other {
+        traits::classify(tcx, def_id, &mut definition);
+        if collection_options.collect_declaration_spans()
+            && definition.kind != DefinitionKind::Other
+        {
+            definition.declaration_span = declaration_span(tcx, def_id, definition.kind);
+        }
     }
+    definition
 }
 
 fn diagnostic_kind(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Option<DefinitionKind> {
@@ -1607,7 +1637,8 @@ fn workspace_root() -> &'static Path {
     &source_paths().workspace_root
 }
 
-struct ReferenceVisitor<'tcx> {
+struct ReferenceVisitor<'tcx, 'uses> {
+    trait_uses: Option<&'uses mut traits::Uses>,
     tcx: TyCtxt<'tcx>,
     source: DefId,
     edge_kind: EdgeKind,
@@ -1616,7 +1647,7 @@ struct ReferenceVisitor<'tcx> {
     targets: HashSet<DefId>,
 }
 
-impl<'tcx> ReferenceVisitor<'tcx> {
+impl<'tcx> ReferenceVisitor<'tcx, '_> {
     fn new(
         tcx: TyCtxt<'tcx>,
         source: DefId,
@@ -1630,6 +1661,7 @@ impl<'tcx> ReferenceVisitor<'tcx> {
             edge_kind,
             typeck_results,
             traverse_bodies,
+            trait_uses: None,
             targets: HashSet::new(),
         }
     }
@@ -1713,7 +1745,7 @@ impl<'tcx> ReferenceVisitor<'tcx> {
     }
 }
 
-impl<'tcx> Visitor<'tcx> for ReferenceVisitor<'tcx> {
+impl<'tcx> Visitor<'tcx> for ReferenceVisitor<'tcx, '_> {
     fn visit_nested_body(&mut self, body_id: hir::BodyId) {
         if !self.traverse_bodies {
             return;
@@ -1731,6 +1763,9 @@ impl<'tcx> Visitor<'tcx> for ReferenceVisitor<'tcx> {
 
     fn visit_expr(&mut self, expression: &'tcx hir::Expr<'tcx>) {
         if let Some(typeck_results) = self.typeck_results {
+            if let Some(uses) = &mut self.trait_uses {
+                uses.observe_expr(self.tcx, typeck_results, expression);
+            }
             match expression.kind {
                 hir::ExprKind::Path(ref qpath @ hir::QPath::TypeRelative(..)) => {
                     self.record(typeck_results.qpath_res(qpath, expression.hir_id));
@@ -1855,7 +1890,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "Hawk frontend uses compiler driver protocol 1, but this driver uses protocol 11; install `cargo-hawk` and `cargo-hawk-driver` from the same release"
+            "Hawk frontend uses compiler driver protocol 1, but this driver uses protocol 12; install `cargo-hawk` and `cargo-hawk-driver` from the same release"
         );
     }
 
@@ -1875,6 +1910,7 @@ mod tests {
             definitions: vec![],
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         };
@@ -1976,14 +2012,14 @@ mod tests {
         );
         assert!(
             parse_collection_options(Some(OsStr::new(
-                CollectionOptions::new(true).as_env_value()
+                &CollectionOptions::new(true).as_env_value()
             )))
             .expect("uniform field collection option")
             .preserve_uniform_field_visibility()
         );
         assert!(
             parse_collection_options(Some(OsStr::new(
-                CollectionOptions::new(true)
+                &CollectionOptions::new(true)
                     .with_declaration_spans()
                     .as_env_value()
             )))

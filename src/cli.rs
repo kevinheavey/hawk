@@ -190,7 +190,14 @@ impl DiagnosticKind {
     }
 
     const fn default_level(self) -> LintLevel {
-        if matches!(self, Self::Finding(FindingKind::UnnecessaryCrateVisibility)) {
+        if matches!(
+            self,
+            Self::Finding(
+                FindingKind::UnnecessaryCrateVisibility
+                    | FindingKind::UnusedTraitMethod
+                    | FindingKind::UnusedTraitImpl
+            )
+        ) {
             LintLevel::Allow
         } else {
             LintLevel::Warn
@@ -282,11 +289,20 @@ enum OutputFormat {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum OnlyFinding {
     DeadPublic,
+    /// Enable and report unused trait methods and implementations.
+    UnusedTraits,
 }
 
 impl OnlyFinding {
     const fn includes(self, kind: FindingKind) -> bool {
-        matches!((self, kind), (Self::DeadPublic, FindingKind::DeadPublic))
+        matches!(
+            (self, kind),
+            (Self::DeadPublic, FindingKind::DeadPublic)
+                | (
+                    Self::UnusedTraits,
+                    FindingKind::UnusedTraitMethod | FindingKind::UnusedTraitImpl
+                )
+        )
     }
 }
 
@@ -325,7 +341,7 @@ pub(crate) fn run(mut raw_args: Vec<String>) -> Result<ExitCode> {
     let check_matches = matches
         .subcommand_matches("check")
         .expect("required check subcommand has matches");
-    let lint_levels = LintLevels::from_matches(check_matches)?;
+    let mut lint_levels = LintLevels::from_matches(check_matches)?;
     let Commands::Check(args) = Args::from_arg_matches(&matches)
         .context("read command-line arguments")?
         .command;
@@ -333,6 +349,15 @@ pub(crate) fn run(mut raw_args: Vec<String>) -> Result<ExitCode> {
         lint_levels.overrides.len(),
         args.allow.len() + args.warn.len() + args.deny.len()
     );
+    let trait_lints = [FindingKind::UnusedTraitMethod, FindingKind::UnusedTraitImpl];
+    if matches!(args.only, Some(OnlyFinding::UnusedTraits)) {
+        // Enable the group before applying explicit -A/-W/-D overrides.
+        for kind in trait_lints {
+            lint_levels
+                .overrides
+                .insert(0, (LintSelector::Diagnostic(kind.into()), LintLevel::Warn));
+        }
+    }
     // Cargo embeds the workspace path in local package IDs. Use the same
     // manifest spelling for metadata and for the instrumented builds.
     let manifest_path = args
@@ -562,11 +587,14 @@ pub(crate) fn run(mut raw_args: Vec<String>) -> Result<ExitCode> {
         .values()
         .map(|source| source.path.clone())
         .collect();
-    let collection_options = if args.output_format == OutputFormat::Json {
+    let mut collection_options = if args.output_format == OutputFormat::Json {
         CollectionOptions::new(config.preserve_uniform_field_visibility()).with_declaration_spans()
     } else {
         CollectionOptions::new(config.preserve_uniform_field_visibility())
     };
+    collection_options.collect_trait_uses = trait_lints
+        .iter()
+        .any(|&kind| lint_levels.level(kind).is_emitted());
     let cache = if args.fix || args.graph_dir.is_some() {
         None
     } else {
@@ -885,7 +913,11 @@ fn json_finding(
             "crate": definition.crate_name,
             "item": definition.name,
             "kind": json_definition_kind(definition.kind),
-            "parent": definition.name.rsplit_once("::").map(|(parent, _)| parent),
+            "parent": if definition.kind == DefinitionKind::TraitImpl {
+                None
+            } else {
+                definition.name.rsplit_once("::").map(|(parent, _)| parent)
+            },
             "module_scope": definition.module_scope,
         },
         "location": definition.declaration_span.as_ref().map_or_else(
@@ -1003,6 +1035,8 @@ fn json_config_diagnostic(
 const fn json_finding_kind(kind: FindingKind) -> &'static str {
     match kind {
         FindingKind::DeadPublic => "dead_public",
+        FindingKind::UnusedTraitMethod => "unused_trait_method",
+        FindingKind::UnusedTraitImpl => "unused_trait_impl",
         FindingKind::UnnecessaryPublic => "unnecessary_public",
         FindingKind::UnnecessaryRestrictedVisibility => "unnecessary_restricted_visibility",
         FindingKind::UnnecessaryCrateVisibility => "unnecessary_crate_visibility",
@@ -1015,6 +1049,8 @@ const fn json_definition_kind(kind: DefinitionKind) -> &'static str {
         DefinitionKind::InherentMethod => "inherent_method",
         DefinitionKind::InherentAssociatedConstant => "inherent_associated_constant",
         DefinitionKind::Trait => "trait",
+        DefinitionKind::TraitMethod => "trait_method",
+        DefinitionKind::TraitImpl => "trait_impl",
         DefinitionKind::Struct => "struct",
         DefinitionKind::Enum => "enum",
         DefinitionKind::Union => "union",
@@ -2463,6 +2499,7 @@ mod tests {
             definitions,
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         };
@@ -2548,6 +2585,7 @@ mod tests {
             definitions: vec![definition.clone()],
             edges: vec![],
             roots: vec![],
+            trait_uses: vec![],
             conservative_roots: vec![],
             required_public_roots: vec![],
         };

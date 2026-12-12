@@ -4058,3 +4058,95 @@ fn reports_only_dead_public_findings_as_json() {
             .all(|diagnostic| diagnostic["code"] != "hawk::unnecessary_public")
     );
 }
+
+#[test]
+fn audits_trait_declarations_and_impls_across_crates() {
+    let context = HawkTestContext::new("unused_traits");
+    let default = context.run(&[]);
+    context.assert_success(&default);
+    assert!(
+        !context
+            .normalized_stdout(&default)
+            .contains("hawk::unused_trait_")
+    );
+
+    let output = context.run(&["--only", "unused-traits", "--output-format=json"]);
+    context.assert_success(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = report["diagnostics"].as_array().unwrap();
+    let actual: Vec<_> = findings
+        .iter()
+        .map(|d| {
+            (
+                d["code"].as_str().unwrap(),
+                d["identity"]["item"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("hawk::unused_trait_method", "Render::required"),
+            ("hawk::unused_trait_method", "Render::provided"),
+            ("hawk::unused_trait_impl", "impl Render for Unused"),
+            (
+                "hawk::unused_trait_impl",
+                "impl std::default::Default for Derived"
+            ),
+            (
+                "hawk::unused_trait_impl",
+                "impl std::default::Default for Manual"
+            ),
+            ("hawk::unused_trait_impl", "impl Convert<u16> for Direct"),
+        ]
+    );
+    assert_eq!(findings[3]["location"]["column"], 10);
+    assert_eq!(findings[3]["location"]["file"], "library/src/lib.rs");
+    assert!(findings[3]["location"]["byte_start"].is_null());
+    assert!(findings[4]["location"]["byte_start"].is_number());
+
+    let output = context.run(&[
+        "--only",
+        "unused-traits",
+        "-A",
+        "hawk::unused_trait_impl",
+        "-D",
+        "warnings",
+    ]);
+    assert!(!output.status.success());
+    let stdout = context.normalized_stdout(&output);
+    assert!(stdout.contains("error[hawk::unused_trait_method]"));
+    assert!(!stdout.contains("hawk::unused_trait_impl"));
+}
+
+#[test]
+fn trait_checks_work_in_binaries_and_do_not_apply_fixes() {
+    let context = HawkTestContext::new("unused_traits");
+    let path = context.workspace().join("app/src/main.rs");
+    let source = r"
+trait Local {
+    fn used(&self) {}
+    fn unused(&self) {}
+}
+#[derive(Default)]
+struct Value;
+impl Local for Value {}
+fn main() { Value.used(); }
+";
+    fs::write(&path, source).unwrap();
+    context.initialize_git();
+    let output = context.run(&["--only", "unused-traits", "--fix"]);
+    context.assert_success(&output);
+    let stdout = context.normalized_stdout(&output);
+    assert!(stdout.contains("Local::unused"), "{stdout}");
+    assert!(stdout.contains("Default for Value"), "{stdout}");
+    assert!(!stdout.contains("Local::used"));
+    assert!(!stdout.contains("impl Local for Value"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+    let output = context.run(&["-A", "warnings", "-W", "hawk::unused_trait_impl"]);
+    context.assert_success(&output);
+    let stdout = context.normalized_stdout(&output);
+    assert!(stdout.contains("warning[hawk::unused_trait_impl]"));
+    assert!(!stdout.contains("hawk::unused_trait_method"));
+}

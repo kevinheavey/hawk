@@ -15,6 +15,27 @@ also finds explicit restricted visibility modifiers that can be removed.
 Optionally, it can suggest restricting `pub(crate)` declarations to
 `pub(super)`.
 
+## Unused trait checks in this fork
+
+This fork adds two opt-in, advisory checks. `hawk::unused_trait_method`
+finds individual methods on traits, including methods with a default body.
+`hawk::unused_trait_impl` finds implementations with no observed workspace
+uses, including both `impl Default for T` and `#[derive(Default)]`.
+
+Build from this fork to get the checks. The upstream releases linked below
+do not include them.
+
+```sh
+rustup toolchain install 1.100.0 --component rustc-dev
+RUSTC_BOOTSTRAP=1 cargo +1.100.0 install --locked \
+  --git https://github.com/kevinheavey/hawk cargo-hawk
+# Run in the workspace to audit
+cargo +1.100.0 hawk check --only unused-traits
+```
+
+Review each finding before removing code. See [usage and limitations](docs/usage.md#unused-trait-checks)
+for coverage of generic bounds, generated code, and indirect calls.
+
 ## Motivation
 
 Hawk is intended for projects like [Ruff](https://github.com/astral-sh/ruff)
